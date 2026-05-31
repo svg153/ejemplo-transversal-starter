@@ -5,6 +5,9 @@ import jwt from "jsonwebtoken"; // Generate real JWTs for the middleware tests.
 
 import app from "../src/app"; // Reuse the production Express app wiring in tests.
 import { config } from "../src/config"; // Reuse shared runtime settings and JWT secret.
+import { AuthService } from "../src/services/auth.service"; // Reuse the auth service to generate contract-correct access and refresh tokens.
+
+const authService = new AuthService(); // Reuse a single auth service instance across the middleware suite.
 
 describe(`JWT middleware on ${config.apiBasePath}/health/protected`, () => {
   // Keep the suite name aligned with the protected route under test.
@@ -88,7 +91,7 @@ describe(`JWT middleware on ${config.apiBasePath}/health/protected`, () => {
     const port = await startServer(); // Start the test server and capture its port.
     const expiredToken = jwt.sign(
       // Create a real JWT that is already expired.
-      { userId: "user-123", email: "sergio@example.com", role: "admin" }, // Provide the claims expected by the middleware.
+      { userId: "user-123", email: "sergio@example.com", role: "admin", tokenType: "access" }, // Provide the access-token claims expected by the middleware.
       config.jwtSecret, // Sign the token with the same secret used by verification.
       { expiresIn: "-1s" }, // Force the token to be expired at verification time.
     ); // Finish expired token creation.
@@ -112,7 +115,7 @@ describe(`JWT middleware on ${config.apiBasePath}/health/protected`, () => {
     const port = await startServer(); // Start the test server and capture its port.
     const incompleteToken = jwt.sign(
       // Create a JWT that omits the required timestamp claims.
-      { userId: "user-123", email: "sergio@example.com", role: "admin" }, // Provide only the identity claims.
+      { userId: "user-123", email: "sergio@example.com", role: "admin", tokenType: "access" }, // Provide only the access-token identity claims.
       config.jwtSecret, // Sign the token with the shared secret so claim validation is the failure point.
       { noTimestamp: true }, // Suppress the automatic iat claim and omit exp by not setting expiresIn.
     ); // Finish incomplete token creation.
@@ -131,15 +134,36 @@ describe(`JWT middleware on ${config.apiBasePath}/health/protected`, () => {
     }); // Validate the invalid-token payload for missing claims.
   }); // Finish the missing-claims test.
 
+  it("returns 401 when a refresh token is used as a bearer token", async () => { // Verify the middleware rejects refresh tokens on bearer-authenticated routes.
+    const port = await startServer(); // Start the test server and capture its port.
+    const refreshToken = authService.generateRefreshToken({ // Generate a contract-correct refresh token through the service.
+      userId: "user-123", // Mirror the stable user identifier used across the suite.
+      email: "sergio@example.com", // Mirror the email shape used across the suite.
+      role: "admin", // Mirror the admin role so tokenType is the deciding rejection factor.
+    }); // Finish refresh token creation.
+    const response = await fetch(
+      `http://127.0.0.1:${port}${config.apiBasePath}/health/protected`,
+      {
+        // Call the protected route with a refresh token in the bearer slot.
+        headers: { authorization: `Bearer ${refreshToken}` }, // Send the refresh JWT in the authorization header.
+      },
+    ); // Finish the fetch call.
+
+    expect(response.status).toBe(401); // Ensure refresh tokens cannot satisfy the bearer-auth contract.
+    await expect(response.json()).resolves.toEqual({
+      error: "Unauthorized",
+      reason: "invalid_token",
+    }); // Validate the invalid-token payload for refresh-token misuse.
+  }); // Finish the refresh-token misuse test.
+
   it("returns 403 when the bearer token belongs to a non-admin user", async () => {
     // Verify the protected health route adds route-level authorization on top of authentication.
     const port = await startServer(); // Start the test server and capture its port.
-    const memberToken = jwt.sign(
-      // Create a valid JWT for a non-admin caller.
-      { userId: "user-123", email: "sergio@example.com", role: "member" }, // Provide a non-admin role to exercise the route guard.
-      config.jwtSecret, // Sign the token with the same secret used by verification.
-      { expiresIn: "15m" }, // Add the ADR-required exp and iat claims automatically.
-    ); // Finish non-admin token creation.
+    const memberToken = authService.generateAccessToken({ // Create a valid access token for a non-admin caller.
+      userId: "user-123", // Mirror the user identifier shape used across the suite.
+      email: "sergio@example.com", // Mirror the email shape used across the suite.
+      role: "member", // Provide a non-admin role to exercise the route guard.
+    }); // Finish non-admin token creation.
     const response = await fetch(
       `http://127.0.0.1:${port}${config.apiBasePath}/health/protected`,
       {
@@ -160,9 +184,7 @@ describe(`JWT middleware on ${config.apiBasePath}/health/protected`, () => {
       email: "sergio@example.com",
       role: "admin",
     }; // Build the expected user payload.
-    const validToken = jwt.sign(validUser, config.jwtSecret, {
-      expiresIn: "15m",
-    }); // Create a valid JWT matching the ADR expectations.
+    const validToken = authService.generateAccessToken(validUser); // Create a valid access token matching the ADR expectations.
     const response = await fetch(
       `http://127.0.0.1:${port}${config.apiBasePath}/health/protected`,
       {
