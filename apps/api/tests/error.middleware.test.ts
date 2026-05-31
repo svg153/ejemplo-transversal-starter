@@ -1,0 +1,195 @@
+import { createServer, type Server } from "node:http"; // Use a real HTTP server so middleware behavior matches production routing.
+import { type AddressInfo } from "node:net"; // Read the random port assigned by the operating system.
+
+import express from "express"; // Build isolated Express apps for focused middleware tests.
+import type { Express } from "express"; // Type the test app helper explicitly.
+import { z } from "zod"; // Build validation schemas that exercise the reusable Zod middleware.
+
+import { AppError, errorMiddleware, validateRequestBody } from "../src/middleware/error.middleware"; // Exercise the new middleware exports directly.
+
+describe("error middleware", () => { // Cover the global error handler and validation middleware behavior.
+  let server: Server | undefined; // Hold the per-test HTTP server instance for cleanup.
+  let consoleErrorSpy: jest.SpyInstance<void, [message?: unknown, ...optionalParams: unknown[]]>; // Capture error logs so tests can assert sanitization.
+
+  beforeEach(() => { // Reset the shared log spy before every test.
+    consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined); // Silence and capture error logging during the test.
+  }); // Finish the log-spy setup.
+
+  afterEach(async () => { // Restore spies and stop the temporary HTTP server after each test.
+    consoleErrorSpy.mockRestore(); // Restore the real console error implementation.
+
+    if (!server) { // Skip shutdown when the test never started a server.
+      return; // Nothing to clean up in this branch.
+    } // Finish the server existence guard.
+
+    const activeServer = server; // Capture the active server after the guard so TypeScript can narrow it safely.
+
+    await new Promise<void>((resolve, reject) => { // Wrap the callback-based server shutdown in a promise.
+      activeServer.close((error) => { // Stop the temporary HTTP server.
+        if (error) { // Fail loudly when cleanup breaks.
+          reject(error); // Surface the shutdown failure to Jest.
+          return; // Prevent resolve from running after reject.
+        } // Finish the shutdown error branch.
+
+        resolve(); // Signal that the server stopped cleanly.
+      }); // Finish the server close callback.
+    }); // Finish the shutdown promise.
+
+    server = undefined; // Reset the server reference for the next test.
+  }); // Finish the shared cleanup.
+
+  async function startServer(testApp: Express): Promise<number> { // Start a dedicated Express app and return its random port.
+    server = createServer(testApp); // Boot the Express app in a real HTTP server.
+
+    await new Promise<void>((resolve) => { // Wait for the server to bind a free localhost port.
+      server?.listen(0, "127.0.0.1", () => resolve()); // Bind the server to an ephemeral port.
+    }); // Finish the listen promise.
+
+    const address = server.address(); // Read the bound address information.
+
+    if (!address || typeof address === "string") { // Guard against unexpected address shapes.
+      throw new Error("Expected the test server to expose a numeric port"); // Fail fast with a clear test error.
+    } // Finish the address guard.
+
+    return (address as AddressInfo).port; // Return the bound port so the test can call the app over HTTP.
+  } // Finish the server helper.
+
+  function createTestApp(): Express { // Build an isolated Express app that exercises the middleware without touching real routes.
+    const testApp = express(); // Create a fresh Express app for the current test.
+
+    testApp.use(express.json()); // Parse JSON bodies so malformed payloads reach the error handler.
+    testApp.get("/known-error", (_request, _response, next) => { // Expose a route that forwards a known application error.
+      next(new AppError(404, "Resource not found.", { error: "NotFoundError" })); // Forward a known 404 error into the handler.
+    }); // Finish the known-error route.
+    testApp.get("/secret-error", (_request, _response, next) => { // Expose a route that forwards nested secret-bearing details.
+      next( // Forward a bad-request error whose message and details require redaction.
+        new AppError(400, "authorization=Bearer top-secret-token", { // Include a secret-bearing message that must be sanitized.
+          error: "BadRequestError", // Preserve the explicit 400-class error identifier.
+          details: { // Build nested details that exercise recursive redaction.
+            token: "token-value-123", // Include a top-level secret-like value.
+            nested: { // Add a nested object to verify recursive sanitization.
+              jwtSecret: "super-secret-value", // Include a nested secret field.
+              DATABASE_URL: "postgresql://postgres:unsafe@localhost:5432/tasks", // Include a nested connection string.
+            }, // Finish the nested secret object.
+            message: "cookie=abc123", // Include a free-form string with an inline secret assignment.
+          }, // Finish the redaction test details.
+        }), // Finish constructing the bad-request error.
+      ); // Finish forwarding the bad-request error.
+    }); // Finish the secret-error route.
+    testApp.get("/unexpected-error", (_request, _response, next) => { // Expose a route that triggers an unhandled exception.
+      next(new Error("token=super-secret-value")); // Forward an unexpected error containing a secret-like fragment.
+    }); // Finish the unexpected-error route.
+    testApp.post( // Expose a route that uses the reusable body validation middleware.
+      "/validated", // Mount the validation test route.
+      validateRequestBody( // Validate the request body before the route runs.
+        z.object({ // Define a minimal schema with field-level failures.
+          email: z.string().email(), // Require a valid email field.
+          count: z.number().int().positive(), // Require a positive integer field.
+        }), // Finish the validation schema.
+      ), // Finish the validation middleware registration.
+      (request, response) => { // Return the parsed payload when validation succeeds.
+        response.status(200).json({ ok: true, body: request.body }); // Echo the validated body for the success case.
+      }, // Finish the validated route handler.
+    ); // Finish the validated route registration.
+    testApp.use(errorMiddleware); // Register the global error handler last, like the real app does.
+
+    return testApp; // Return the fully configured test app.
+  } // Finish the test-app factory.
+
+  it("preserves explicit status codes for known application errors", async () => { // Verify that known application errors keep their status codes and shape.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/known-error`); // Call the known-error route over HTTP.
+    const payload = (await response.json()) as { [key: string]: unknown }; // Parse the JSON response for assertions.
+
+    expect(response.status).toBe(404); // Ensure the explicit application status code is preserved.
+    expect(payload).toMatchObject({ // Verify the normalized response envelope.
+      error: "NotFoundError", // Expect the stable application error identifier.
+      message: "Resource not found.", // Expect the explicit public application message.
+      status: 404, // Expect the status inside the JSON payload.
+    }); // Finish the normalized payload assertion.
+    expect(typeof payload.timestamp).toBe("string"); // Ensure the response includes a traceable timestamp.
+  }); // Finish the known-application-error test.
+
+  it("redacts nested secrets from responses", async () => { // Verify that recursive redaction removes secrets from messages and details.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/secret-error`); // Call the route that returns nested secret-bearing details.
+    const responseText = await response.text(); // Capture the raw response body so secret strings can be excluded directly.
+    const payload = JSON.parse(responseText) as { [key: string]: unknown }; // Parse the normalized JSON payload.
+
+    expect(response.status).toBe(400); // Ensure the known bad-request status code is preserved.
+    expect(responseText).not.toContain("top-secret-token"); // Ensure the secret bearer token never reaches the response.
+    expect(responseText).not.toContain("token-value-123"); // Ensure top-level secret values are redacted recursively.
+    expect(responseText).not.toContain("super-secret-value"); // Ensure nested secret values are redacted recursively.
+    expect(responseText).not.toContain("postgresql://"); // Ensure connection strings are redacted recursively.
+    expect(payload).toMatchObject({ // Verify the normalized payload still exposes the stable envelope.
+      error: "BadRequestError", // Expect the stable bad-request error identifier.
+      status: 400, // Expect the status inside the payload.
+    }); // Finish the normalized envelope assertion.
+    expect(payload.message).toContain("[REDACTED]"); // Ensure the public message remains sanitized instead of leaking raw secret content.
+    expect(payload).toHaveProperty("details"); // Ensure sanitized details are still returned for actionable 4xx errors.
+  }); // Finish the secret-redaction response test.
+
+  it("returns a generic 500 response and sanitized traceable log for unhandled exceptions", async () => { // Verify that unexpected errors become generic 500 responses with safe logging.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/unexpected-error`); // Call the route that triggers an unhandled exception.
+    const responseText = await response.text(); // Capture the raw response body so secret strings can be excluded directly.
+    const payload = JSON.parse(responseText) as { [key: string]: unknown }; // Parse the normalized JSON payload.
+    const loggedOutput = consoleErrorSpy.mock.calls.map((call) => call.join(" ")).join("\n"); // Flatten the captured console output for assertions.
+
+    expect(response.status).toBe(500); // Ensure unexpected exceptions default to an internal server error.
+    expect(payload).toEqual({ // Verify the exact normalized 500 payload shape.
+      error: "InternalServerError", // Expect the stable internal error identifier.
+      message: "Internal server error.", // Expect the generic public message for unexpected failures.
+      status: 500, // Expect the status inside the JSON payload.
+      timestamp: expect.any(String), // Expect a traceable timestamp in the payload.
+    }); // Finish the 500 payload assertion.
+    expect(responseText).not.toContain("super-secret-value"); // Ensure the unexpected error message never leaks to the client.
+    expect(loggedOutput).toContain("[api-error]"); // Ensure the failure produced a structured error log entry.
+    expect(loggedOutput).toContain("\"path\":\"/unexpected-error\""); // Ensure the log is traceable back to the failing route.
+    expect(loggedOutput).toContain("\"status\":500"); // Ensure the log includes the resolved status code.
+    expect(loggedOutput).not.toContain("super-secret-value"); // Ensure the log output does not leak raw secret fragments.
+  }); // Finish the unhandled-exception test.
+
+  it("handles malformed JSON payloads safely", async () => { // Verify that malformed JSON produces a normalized bad-request response.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/validated`, { // Send a malformed JSON request to the validated route.
+      method: "POST", // Use POST so the JSON parser reads the request body.
+      headers: { "Content-Type": "application/json" }, // Mark the payload as JSON for the parser.
+      body: "{\"email\":", // Send invalid JSON to trigger the parser failure branch.
+    }); // Finish the malformed JSON request.
+    const payload = (await response.json()) as { [key: string]: unknown }; // Parse the normalized JSON response for assertions.
+
+    expect(response.status).toBe(400); // Ensure malformed JSON is reported as a bad request.
+    expect(payload).toEqual({ // Verify the exact normalized malformed-JSON payload shape.
+      error: "BadRequestError", // Expect the stable bad-request identifier for parser failures.
+      message: "Malformed JSON request body.", // Expect the stable parser failure message.
+      status: 400, // Expect the status inside the JSON payload.
+      timestamp: expect.any(String), // Expect a traceable timestamp in the payload.
+    }); // Finish the malformed JSON payload assertion.
+  }); // Finish the malformed-JSON test.
+
+  it("returns field-level issues when request validation fails", async () => { // Verify that the reusable Zod middleware returns 422 validation details.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/validated`, { // Send an invalid payload to the validated route.
+      method: "POST", // Use POST so the validation middleware receives a request body.
+      headers: { "Content-Type": "application/json" }, // Mark the payload as JSON so it is parsed first.
+      body: JSON.stringify({ email: "not-an-email", count: 0 }), // Send data that violates both schema fields.
+    }); // Finish the invalid validation request.
+    const payload = (await response.json()) as { [key: string]: unknown }; // Parse the normalized JSON payload for assertions.
+    const details = payload.details as Array<{ [key: string]: unknown }>; // Narrow the field-level details for focused assertions.
+
+    expect(response.status).toBe(422); // Ensure validation failures return the expected 422 status code.
+    expect(payload).toMatchObject({ // Verify the standard validation response envelope.
+      error: "ValidationError", // Expect the stable validation error identifier.
+      message: "Request validation failed.", // Expect the stable validation failure message.
+      status: 422, // Expect the status inside the JSON payload.
+    }); // Finish the validation response envelope assertion.
+    expect(Array.isArray(details)).toBe(true); // Ensure field-level issues are returned as an array.
+    expect(details).toEqual( // Verify both field-level issue entries are preserved.
+      expect.arrayContaining([ // Assert the response contains both expected field-level issues.
+        expect.objectContaining({ path: "email", code: "invalid_string" }), // Expect the invalid email issue to be surfaced.
+        expect.objectContaining({ path: "count", code: "too_small" }), // Expect the non-positive count issue to be surfaced.
+      ]), // Finish the expected field-level issues.
+    ); // Finish the field-level details assertion.
+  }); // Finish the validation-failure test.
+}); // Finish the error middleware test suite.
