@@ -63,15 +63,17 @@ describe("error middleware", () => { // Cover the global error handler and valid
     }); // Finish the known-error route.
     testApp.get("/secret-error", (_request, _response, next) => { // Expose a route that forwards nested secret-bearing details.
       next( // Forward a bad-request error whose message and details require redaction.
-        new AppError(400, "authorization=Bearer top-secret-token", { // Include a secret-bearing message that must be sanitized.
+        new AppError(400, "accessToken=top-secret-token", { // Include a compound secret-bearing message that must be sanitized.
           error: "BadRequestError", // Preserve the explicit 400-class error identifier.
           details: { // Build nested details that exercise recursive redaction.
-            token: "token-value-123", // Include a top-level secret-like value.
+            accessToken: "token-value-123", // Include a top-level compound secret-like value.
+            refreshToken: "refresh-token-456", // Include a sibling compound secret-like value.
             nested: { // Add a nested object to verify recursive sanitization.
               jwtSecret: "super-secret-value", // Include a nested secret field.
               DATABASE_URL: "postgresql://postgres:unsafe@localhost:5432/tasks", // Include a nested connection string.
+              sessionToken: "session-token-789", // Include another compound secret field deeper in the payload.
             }, // Finish the nested secret object.
-            message: "cookie=abc123", // Include a free-form string with an inline secret assignment.
+            message: "refreshToken=abc123", // Include a free-form string with a compound inline secret assignment.
           }, // Finish the redaction test details.
         }), // Finish constructing the bad-request error.
       ); // Finish forwarding the bad-request error.
@@ -115,12 +117,18 @@ describe("error middleware", () => { // Cover the global error handler and valid
     const response = await fetch(`http://127.0.0.1:${port}/secret-error`); // Call the route that returns nested secret-bearing details.
     const responseText = await response.text(); // Capture the raw response body so secret strings can be excluded directly.
     const payload = JSON.parse(responseText) as { [key: string]: unknown }; // Parse the normalized JSON payload.
+    const loggedOutput = consoleErrorSpy.mock.calls.map((call) => call.join(" ")).join("\n"); // Flatten the captured console output for assertions.
 
     expect(response.status).toBe(400); // Ensure the known bad-request status code is preserved.
     expect(responseText).not.toContain("top-secret-token"); // Ensure the secret bearer token never reaches the response.
     expect(responseText).not.toContain("token-value-123"); // Ensure top-level secret values are redacted recursively.
+    expect(responseText).not.toContain("refresh-token-456"); // Ensure sibling compound secret values are redacted recursively.
     expect(responseText).not.toContain("super-secret-value"); // Ensure nested secret values are redacted recursively.
+    expect(responseText).not.toContain("session-token-789"); // Ensure nested compound secret values are redacted recursively.
     expect(responseText).not.toContain("postgresql://"); // Ensure connection strings are redacted recursively.
+    expect(loggedOutput).not.toContain("top-secret-token"); // Ensure the log output does not leak compound secret values from messages.
+    expect(loggedOutput).not.toContain("token-value-123"); // Ensure the log output does not leak compound secret values from details.
+    expect(loggedOutput).not.toContain("refresh-token-456"); // Ensure sibling compound secret values stay redacted in logs too.
     expect(payload).toMatchObject({ // Verify the normalized payload still exposes the stable envelope.
       error: "BadRequestError", // Expect the stable bad-request error identifier.
       status: 400, // Expect the status inside the payload.
@@ -168,7 +176,7 @@ describe("error middleware", () => { // Cover the global error handler and valid
     }); // Finish the malformed JSON payload assertion.
   }); // Finish the malformed-JSON test.
 
-  it("returns field-level issues when request validation fails", async () => { // Verify that the reusable Zod middleware returns 422 validation details.
+  it("returns field-level issues when request validation fails", async () => { // Verify that the reusable Zod middleware returns 400 validation details.
     const port = await startServer(createTestApp()); // Start the isolated middleware test app.
     const response = await fetch(`http://127.0.0.1:${port}/validated`, { // Send an invalid payload to the validated route.
       method: "POST", // Use POST so the validation middleware receives a request body.
@@ -178,11 +186,11 @@ describe("error middleware", () => { // Cover the global error handler and valid
     const payload = (await response.json()) as { [key: string]: unknown }; // Parse the normalized JSON payload for assertions.
     const details = payload.details as Array<{ [key: string]: unknown }>; // Narrow the field-level details for focused assertions.
 
-    expect(response.status).toBe(422); // Ensure validation failures return the expected 422 status code.
+    expect(response.status).toBe(400); // Ensure validation failures return the bad-request status required by issue #5.
     expect(payload).toMatchObject({ // Verify the standard validation response envelope.
       error: "ValidationError", // Expect the stable validation error identifier.
       message: "Request validation failed.", // Expect the stable validation failure message.
-      status: 422, // Expect the status inside the JSON payload.
+      status: 400, // Expect the status inside the JSON payload.
     }); // Finish the validation response envelope assertion.
     expect(Array.isArray(details)).toBe(true); // Ensure field-level issues are returned as an array.
     expect(details).toEqual( // Verify both field-level issue entries are preserved.

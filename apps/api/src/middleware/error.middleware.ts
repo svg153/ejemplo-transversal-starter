@@ -14,12 +14,13 @@ const SENSITIVE_KEYWORDS = [ // List the keywords that must never leak through m
   "jwtSecret", // Redact explicitly named JWT secret fields.
   "DATABASE_URL", // Redact explicit database URL fields.
 ]; // Finish the sensitive keyword list.
+const SENSITIVE_KEY_NAME_PATTERN = `[A-Za-z0-9_]*(?:${SENSITIVE_KEYWORDS.join("|")})[A-Za-z0-9_]*`; // Match full key names that contain a sensitive keyword fragment.
 const SENSITIVE_ASSIGNMENT_PATTERN = new RegExp( // Redact simple key=value or key:value string fragments before broader replacements.
-  `\\b(${SENSITIVE_KEYWORDS.join("|")})\\b\\s*[:=]\\s*("[^"]*"|'[^']*'|[^,\\s;]+)`, // Match supported secret-like assignments in strings.
+  `\\b(${SENSITIVE_KEY_NAME_PATTERN})\\b\\s*[:=]\\s*("[^"]*"|'[^']*'|[^,\\s;]+)`, // Match supported secret-like assignments, including compound key names.
   "giu", // Apply the replacement globally and case-insensitively.
 ); // Finish the assignment redaction regex.
 const SENSITIVE_WORD_PATTERN = new RegExp( // Redact standalone sensitive words that still appear in strings.
-  `\\b(${SENSITIVE_KEYWORDS.join("|")})\\b`, // Match any configured sensitive keyword as a whole word.
+  `\\b(${SENSITIVE_KEY_NAME_PATTERN})\\b`, // Match any configured sensitive keyword or compound key name as a whole word.
   "giu", // Apply the replacement globally and case-insensitively.
 ); // Finish the word redaction regex.
 const BEARER_TOKEN_PATTERN = /Bearer\s+[^,\s;]+/giu; // Redact bearer tokens embedded in free-form strings.
@@ -80,7 +81,7 @@ export function validateRequestBody(schema: ZodTypeAny): RequestHandler { // Cre
 
     if (!validationResult.success) { // Branch when the payload fails schema validation.
       next( // Forward a normalized validation error into the global handler.
-        new AppError(422, "Request validation failed.", { // Preserve the 422 response contract explicitly.
+        new AppError(400, "Request validation failed.", { // Preserve the bad-request response contract required by issue #5.
           error: "ValidationError", // Use a stable error identifier for clients.
           details: validationResult.error.issues.map(formatValidationIssue), // Surface sanitized field-level issues for clients.
         }), // Finish constructing the validation error.
@@ -126,7 +127,7 @@ function getErrorStatus(error: unknown): number { // Resolve the HTTP status cod
   } // Finish the application error branch.
 
   if (error instanceof ZodError) { // Treat raw Zod errors as validation failures.
-    return 422; // Return the Unprocessable Entity status for validation errors.
+    return 400; // Return the Bad Request status for validation errors.
   } // Finish the Zod error branch.
 
   if (isMalformedJsonError(error)) { // Treat malformed JSON parser failures as bad requests.
@@ -294,5 +295,5 @@ function isStatusCode(value: unknown): value is number { // Narrow unknown value
 } // Finish the status-code guard.
 
 function isSensitiveKey(key: string): boolean { // Detect whether an object key should be fully redacted.
-  return SENSITIVE_KEYWORDS.some((keyword) => keyword.toLowerCase() === key.toLowerCase()); // Match configured sensitive keywords case-insensitively.
+  return SENSITIVE_KEYWORDS.some((keyword) => key.toLowerCase().includes(keyword.toLowerCase())); // Match sensitive keyword fragments inside compound key names case-insensitively.
 } // Finish the sensitive-key guard.
