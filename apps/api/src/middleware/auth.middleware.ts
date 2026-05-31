@@ -12,6 +12,7 @@ export type AuthenticatedUser = JwtPayload & {
   userId: string; // Require a stable user identifier in the JWT payload.
   email: string; // Require the user email in the JWT payload.
   role: string; // Require the user role in the JWT payload.
+  tokenType: "access"; // Require the token to satisfy the access-token contract only.
   exp: number; // Require the token expiration timestamp mandated by the ADR.
   iat: number; // Require the token issued-at timestamp mandated by the ADR.
 }; // Finish the authenticated user contract.
@@ -76,6 +77,7 @@ function isAuthenticatedUser(
     typeof payload.userId === "string" && // Ensure the payload carries a string user identifier.
     typeof payload.email === "string" && // Ensure the payload carries a string email.
     typeof payload.role === "string" && // Ensure the payload carries a string role.
+    payload.tokenType === "access" && // Ensure the payload is explicitly an access token instead of a refresh token.
     typeof payload.exp === "number" && // Ensure the payload carries a numeric expiration timestamp.
     typeof payload.iat === "number" // Ensure the payload carries a numeric issued-at timestamp.
   ); // Finish the payload shape validation.
@@ -119,7 +121,7 @@ export function requireAuth(
 
   try {
     // Isolate JWT verification failures in a dedicated error branch.
-    const decodedPayload = jwt.verify(tokenResult.token, config.jwtSecret); // Verify the token signature and expiration using the shared secret.
+    const decodedPayload = jwt.verify(tokenResult.token, config.jwtSecret, { algorithms: ["HS256"] }); // Verify the token signature, algorithm, and expiration using the shared secret.
 
     if (!isAuthenticatedUser(decodedPayload)) {
       // Reject tokens that do not contain the required claims.
