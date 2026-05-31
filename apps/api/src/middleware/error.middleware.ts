@@ -99,14 +99,16 @@ export const errorMiddleware: ErrorRequestHandler = (error, request, response, _
   const status = getErrorStatus(error); // Resolve the most appropriate HTTP status code for the failure.
   const errorLabel = getErrorLabel(error, status); // Resolve the stable public error identifier.
   const message = getPublicMessage(error, status); // Resolve the sanitized public error summary.
-  const details = getErrorDetails(error); // Resolve any sanitized structured error details.
+  const logDetails = getLogDetails(error); // Resolve any sanitized structured details that can safely appear in logs.
+  const responseDetails = getResponseDetails(error, status); // Resolve any sanitized structured details that are safe to expose to clients.
   const timestamp = new Date().toISOString(); // Stamp the failure with a traceable server-side timestamp.
-  const logPayload = details === undefined // Build the structured log payload with optional sanitized details.
-    ? { timestamp, status, error: errorLabel, message, method: request.method, path: request.originalUrl || request.url } // Keep the base trace fields when no details exist.
-    : { timestamp, status, error: errorLabel, message, method: request.method, path: request.originalUrl || request.url, details }; // Include sanitized details when they exist.
-  const payload: ErrorResponse = details === undefined // Build the minimal or detailed payload shape consistently.
+  const path = sanitizeLoggedPath(request.originalUrl || request.url); // Sanitize query-string secrets before emitting request metadata into logs.
+  const logPayload = logDetails === undefined // Build the structured log payload with optional sanitized details.
+    ? { timestamp, status, error: errorLabel, message, method: request.method, path } // Keep the base trace fields when no details exist.
+    : { timestamp, status, error: errorLabel, message, method: request.method, path, details: logDetails }; // Include sanitized details when they exist.
+  const payload: ErrorResponse = responseDetails === undefined // Build the minimal or detailed payload shape consistently.
     ? { error: errorLabel, message, status, timestamp } // Return the base error fields when no details exist.
-    : { error: errorLabel, message, status, timestamp, details }; // Return the base fields plus sanitized details when available.
+    : { error: errorLabel, message, status, timestamp, details: responseDetails }; // Return the base fields plus sanitized details when available.
 
   console.error(`[api-error] ${JSON.stringify(logPayload)}`); // Emit a timestamped sanitized error log for observability.
 
@@ -115,7 +117,7 @@ export const errorMiddleware: ErrorRequestHandler = (error, request, response, _
 
 function formatValidationIssue(issue: ZodIssue): ValidationIssueDetails { // Convert a Zod issue into a stable field-level response shape.
   return { // Return the normalized issue fields.
-    path: sanitizeString(issue.path.length > 0 ? issue.path.map(String).join(".") : "body"), // Surface the failing field path or the body root.
+    path: formatValidationPath(issue.path), // Surface the failing field path without destroying legitimate field names like password.
     message: sanitizeString(issue.message), // Surface the sanitized issue message.
     code: sanitizeString(issue.code), // Surface the sanitized Zod issue code.
   }; // Finish the normalized issue payload.
@@ -208,7 +210,7 @@ function getPublicMessage(error: unknown, status: number): string { // Resolve t
   return "Request failed."; // Fall back to a generic message when nothing better exists.
 } // Finish the public message resolver.
 
-function getErrorDetails(error: unknown): SanitizedValue | undefined { // Resolve sanitized structured details for actionable client errors.
+function getLogDetails(error: unknown): SanitizedValue | undefined { // Resolve sanitized structured details for log output.
   if (error instanceof AppError && error.details !== undefined) { // Respect structured details provided by known application errors.
     return sanitizeUnknown(error.details); // Sanitize the application error details recursively.
   } // Finish the application error details branch.
@@ -222,7 +224,15 @@ function getErrorDetails(error: unknown): SanitizedValue | undefined { // Resolv
   } // Finish the generic details branch.
 
   return undefined; // Omit details when none are available.
-} // Finish the details resolver.
+} // Finish the log-details resolver.
+
+function getResponseDetails(error: unknown, status: number): SanitizedValue | undefined { // Resolve sanitized structured details that are safe to expose to clients.
+  if (status >= 500) { // Hide all structured details for unexpected and internal server failures.
+    return undefined; // Keep 5xx responses generic even when upstream libraries attach diagnostics.
+  } // Finish the internal-details guard.
+
+  return getLogDetails(error); // Reuse the sanitized detail shape for actionable client-error responses.
+} // Finish the response-details resolver.
 
 function sanitizeUnknown(value: unknown, seen: WeakSet<object> = new WeakSet<object>()): SanitizedValue { // Recursively sanitize unknown values into JSON-safe data.
   if (value === null) { // Preserve null values without modification.
@@ -258,6 +268,8 @@ function sanitizeUnknown(value: unknown, seen: WeakSet<object> = new WeakSet<obj
       const sanitizedKey = isSensitiveKey(key) ? REDACTED_VALUE : sanitizeString(key); // Redact sensitive keys before exposing them.
       sanitizedObject[sanitizedKey] = isSensitiveKey(key) // Decide whether to redact the entire value or recurse into it.
         ? REDACTED_VALUE // Replace values under sensitive keys with the redaction marker.
+        : key === "path" && typeof nestedValue === "string" // Preserve validation-path semantics without over-redacting field names like password.
+          ? sanitizePathValue(nestedValue) // Sanitize only true secret fragments inside path strings.
         : sanitizeUnknown(nestedValue, seen); // Otherwise recurse into the nested value.
     } // Finish the object sanitization loop.
 
@@ -274,6 +286,43 @@ function sanitizeString(value: string): string { // Redact sensitive fragments f
     .replace(SENSITIVE_ASSIGNMENT_PATTERN, (_match, key: string) => `${key}=[REDACTED]`) // Remove assignment-style secret values while preserving context.
     .replace(SENSITIVE_WORD_PATTERN, REDACTED_VALUE); // Remove any remaining sensitive keywords from the string.
 } // Finish the string sanitizer.
+
+function formatValidationPath(path: readonly (string | number)[]): string { // Format Zod issue paths without over-redacting legitimate field names.
+  if (path.length === 0) { // Fall back to the request body root when Zod reports no concrete path.
+    return "body"; // Return the body root label for top-level validation issues.
+  } // Finish the empty-path branch.
+
+  return path.map((segment) => sanitizePathSegment(String(segment))).join("."); // Preserve field names while still redacting secret-like path fragments.
+} // Finish the validation-path formatter.
+
+function sanitizePathSegment(value: string): string { // Redact actual secret payload fragments from path segments without hiding field names.
+  return value // Start with the raw segment so legitimate names like password remain visible.
+    .replace(BEARER_TOKEN_PATTERN, "Bearer [REDACTED]") // Remove raw bearer token fragments if a path segment ever contains one.
+    .replace(CONNECTION_STRING_PATTERN, REDACTED_VALUE) // Remove embedded connection strings from dynamic path segments.
+    .replace(SENSITIVE_ASSIGNMENT_PATTERN, (_match, key: string) => `${key}=[REDACTED]`); // Redact assignment-style values while preserving the key context.
+} // Finish the path-segment sanitizer.
+
+function sanitizePathValue(value: string): string { // Sanitize full dotted validation paths without hiding sensitive-looking field names.
+  return value.split(".").map((segment) => sanitizePathSegment(segment)).join("."); // Preserve each path segment while redacting embedded secret fragments only.
+} // Finish the path-value sanitizer.
+
+function sanitizeLoggedPath(value: string): string { // Sanitize secret-bearing query-string values before logging request metadata.
+  const [pathname, query = ""] = value.split("?", 2); // Separate the path from the raw query string while preserving relative URLs.
+
+  if (query === "") { // Return early when the URL has no query string to sanitize.
+    return pathname; // Keep the original path untouched in the no-query case.
+  } // Finish the no-query branch.
+
+  const sanitizedQuery = new URLSearchParams(); // Rebuild the query string with redacted sensitive values.
+
+  for (const [key, queryValue] of new URLSearchParams(query).entries()) { // Visit each query parameter in order.
+    sanitizedQuery.append(key, isSensitiveKey(key) ? REDACTED_VALUE : sanitizePathSegment(queryValue)); // Fully redact sensitive parameters while lightly sanitizing the rest.
+  } // Finish the query-parameter sanitization loop.
+
+  const normalizedQuery = sanitizedQuery.toString(); // Serialize the sanitized query string back into URL form.
+
+  return normalizedQuery === "" ? pathname : `${pathname}?${normalizedQuery}`; // Return the sanitized URL while preserving traceable non-secret parameters.
+} // Finish the logged-path sanitizer.
 
 function isMalformedJsonError(error: unknown): boolean { // Detect malformed JSON parser failures raised by Express.
   return error instanceof SyntaxError // Ensure the error is a syntax error first.

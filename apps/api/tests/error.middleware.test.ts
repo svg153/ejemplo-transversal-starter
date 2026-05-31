@@ -81,6 +81,12 @@ describe("error middleware", () => { // Cover the global error handler and valid
     testApp.get("/unexpected-error", (_request, _response, next) => { // Expose a route that triggers an unhandled exception.
       next(new Error("token=super-secret-value")); // Forward an unexpected error containing a secret-like fragment.
     }); // Finish the unexpected-error route.
+    testApp.get("/query-secret-error", (_request, _response, next) => { // Expose a route that verifies logged request paths sanitize secret query parameters.
+      next(new AppError(400, "Query string secrets should be redacted.", { error: "BadRequestError" })); // Forward a known client error so the log payload captures the request URL.
+    }); // Finish the query-secret-error route.
+    testApp.get("/generic-5xx-error", (_request, _response, next) => { // Expose a route that forwards a generic 5xx error-like object with diagnostic details.
+      next({ status: 503, details: { accessToken: "token-value-123", hint: "safe-diagnostic" } }); // Forward a non-Error object that should stay generic to clients.
+    }); // Finish the generic-5xx-error route.
     testApp.post( // Expose a route that uses the reusable body validation middleware.
       "/validated", // Mount the validation test route.
       validateRequestBody( // Validate the request body before the route runs.
@@ -93,6 +99,17 @@ describe("error middleware", () => { // Cover the global error handler and valid
         response.status(200).json({ ok: true, body: request.body }); // Echo the validated body for the success case.
       }, // Finish the validated route handler.
     ); // Finish the validated route registration.
+    testApp.post( // Expose a route that validates password-like field paths without over-redacting them.
+      "/validated-password", // Mount the password-focused validation test route.
+      validateRequestBody( // Validate the password payload before the route runs.
+        z.object({ // Define the minimal password schema needed for the regression test.
+          password: z.string().min(8), // Require a longer password so short values trigger a validation issue.
+        }), // Finish the password-focused validation schema.
+      ), // Finish the password validation middleware registration.
+      (_request, response) => { // Return a simple success payload when validation passes unexpectedly.
+        response.status(200).json({ ok: true }); // Keep the happy-path response minimal for the focused regression route.
+      }, // Finish the password validation route handler.
+    ); // Finish the password validation route registration.
     testApp.use(errorMiddleware); // Register the global error handler last, like the real app does.
 
     return testApp; // Return the fully configured test app.
@@ -158,6 +175,27 @@ describe("error middleware", () => { // Cover the global error handler and valid
     expect(loggedOutput).not.toContain("super-secret-value"); // Ensure the log output does not leak raw secret fragments.
   }); // Finish the unhandled-exception test.
 
+  it("keeps password validation paths usable while still redacting secrets", async () => { // Verify password-like field names remain actionable in validation details.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/validated-password`, { // Send an invalid password payload to the focused validation route.
+      method: "POST", // Use POST so the validation middleware receives a request body.
+      headers: { "Content-Type": "application/json" }, // Mark the payload as JSON so the body parser runs first.
+      body: JSON.stringify({ password: "short" }), // Send a short password value that fails the minimum-length rule.
+    }); // Finish the invalid password validation request.
+    const payload = (await response.json()) as { [key: string]: unknown }; // Parse the normalized JSON payload for assertions.
+    const details = payload.details as Array<{ [key: string]: unknown }>; // Narrow the field-level details for focused assertions.
+    const responseText = JSON.stringify(payload); // Serialize the payload so raw secret values can be excluded directly.
+
+    expect(response.status).toBe(400); // Ensure password validation failures still use the current issue-5 validation status.
+    expect(details).toEqual( // Verify the password issue keeps its actionable field path.
+      expect.arrayContaining([ // Assert the response contains the expected password issue entry.
+        expect.objectContaining({ path: "password", code: "too_small" }), // Expect the password field path to remain intact for clients.
+      ]), // Finish the expected password issue assertion.
+    ); // Finish the password issue details assertion.
+    expect(responseText).not.toContain("\"path\":\"[REDACTED]\""); // Ensure the field path itself is no longer redacted away.
+    expect(responseText).not.toContain("short"); // Ensure the submitted password value never appears in the response payload.
+  }); // Finish the password-path regression test.
+
   it("handles malformed JSON payloads safely", async () => { // Verify that malformed JSON produces a normalized bad-request response.
     const port = await startServer(createTestApp()); // Start the isolated middleware test app.
     const response = await fetch(`http://127.0.0.1:${port}/validated`, { // Send a malformed JSON request to the validated route.
@@ -175,6 +213,17 @@ describe("error middleware", () => { // Cover the global error handler and valid
       timestamp: expect.any(String), // Expect a traceable timestamp in the payload.
     }); // Finish the malformed JSON payload assertion.
   }); // Finish the malformed-JSON test.
+
+  it("sanitizes secret query-string values in error logs", async () => { // Verify logged request metadata redacts secret-bearing query parameters.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/query-secret-error?accessToken=plain-secret&refreshToken=other-secret&page=2`); // Call the route with secret-bearing query parameters.
+    const loggedOutput = consoleErrorSpy.mock.calls.map((call) => call.join(" ")).join("\n"); // Flatten the captured console output for assertions.
+
+    expect(response.status).toBe(400); // Ensure the known client error status is still preserved.
+    expect(loggedOutput).toContain("\"path\":\"/query-secret-error?accessToken=%5BREDACTED%5D&refreshToken=%5BREDACTED%5D&page=2\""); // Ensure sensitive query values are redacted while safe parameters remain traceable.
+    expect(loggedOutput).not.toContain("plain-secret"); // Ensure the raw access token never reaches the log output.
+    expect(loggedOutput).not.toContain("other-secret"); // Ensure the raw refresh token never reaches the log output.
+  }); // Finish the query-string sanitization test.
 
   it("returns field-level issues when request validation fails", async () => { // Verify that the reusable Zod middleware returns 400 validation details.
     const port = await startServer(createTestApp()); // Start the isolated middleware test app.
@@ -200,4 +249,24 @@ describe("error middleware", () => { // Cover the global error handler and valid
       ]), // Finish the expected field-level issues.
     ); // Finish the field-level details assertion.
   }); // Finish the validation-failure test.
+
+  it("hides details for generic 5xx error-like objects while keeping logs sanitized", async () => { // Verify internal diagnostic details do not leak to clients for generic 5xx failures.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/generic-5xx-error`); // Call the route that throws a generic 5xx error-like object.
+    const responseText = await response.text(); // Capture the raw response body so leaked diagnostics can be excluded directly.
+    const payload = JSON.parse(responseText) as { [key: string]: unknown }; // Parse the normalized JSON payload for assertions.
+    const loggedOutput = consoleErrorSpy.mock.calls.map((call) => call.join(" ")).join("\n"); // Flatten the captured console output for assertions.
+
+    expect(response.status).toBe(503); // Ensure the explicit generic 5xx status code is preserved.
+    expect(payload).toEqual({ // Verify the response stays generic even when the thrown object carries details.
+      error: "InternalServerError", // Expect the stable internal error identifier for generic 5xx failures.
+      message: "Internal server error.", // Expect the generic public message for internal failures.
+      status: 503, // Expect the status inside the payload.
+      timestamp: expect.any(String), // Expect a traceable timestamp in the payload.
+    }); // Finish the generic 5xx payload assertion.
+    expect(responseText).not.toContain("safe-diagnostic"); // Ensure diagnostic detail fields never reach the client response.
+    expect(responseText).not.toContain("token-value-123"); // Ensure secret-bearing diagnostic detail values never reach the client response.
+    expect(loggedOutput).toContain("safe-diagnostic"); // Ensure sanitized diagnostic details still reach the server logs for traceability.
+    expect(loggedOutput).not.toContain("token-value-123"); // Ensure the server logs still redact secret-bearing diagnostic values.
+  }); // Finish the generic-5xx detail-hiding test.
 }); // Finish the error middleware test suite.
