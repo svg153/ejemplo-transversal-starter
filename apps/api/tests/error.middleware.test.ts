@@ -87,6 +87,14 @@ describe("error middleware", () => { // Cover the global error handler and valid
     testApp.get("/generic-5xx-error", (_request, _response, next) => { // Expose a route that forwards a generic 5xx error-like object with diagnostic details.
       next({ status: 503, details: { accessToken: "token-value-123", hint: "safe-diagnostic" } }); // Forward a non-Error object that should stay generic to clients.
     }); // Finish the generic-5xx-error route.
+    testApp.get("/app-error-5xx", (_request, _response, next) => { // Expose a route that forwards an AppError with a 5xx status code.
+      next( // Forward the 5xx AppError into the global middleware.
+        new AppError(503, "Replica sync timeout.", { // Include a custom internal message that must stay off the client response.
+          error: "ReplicaTimeoutError", // Include a custom internal error label that must stay off the client response.
+          details: { hint: "safe-diagnostic", accessToken: "token-value-123" }, // Keep safe diagnostics for logs while redacting secret-bearing values.
+        }), // Finish constructing the 5xx AppError.
+      ); // Finish forwarding the 5xx AppError.
+    }); // Finish the app-error-5xx route.
     testApp.post( // Expose a route that uses the reusable body validation middleware.
       "/validated", // Mount the validation test route.
       validateRequestBody( // Validate the request body before the route runs.
@@ -174,6 +182,27 @@ describe("error middleware", () => { // Cover the global error handler and valid
     expect(loggedOutput).toContain("\"status\":500"); // Ensure the log includes the resolved status code.
     expect(loggedOutput).not.toContain("super-secret-value"); // Ensure the log output does not leak raw secret fragments.
   }); // Finish the unhandled-exception test.
+
+  it("forces 5xx AppError responses to use the generic internal envelope", async () => { // Verify AppError instances with 5xx statuses stay generic to clients.
+    const port = await startServer(createTestApp()); // Start the isolated middleware test app.
+    const response = await fetch(`http://127.0.0.1:${port}/app-error-5xx`); // Call the route that throws a 5xx AppError.
+    const responseText = await response.text(); // Capture the raw response body so custom internals can be excluded directly.
+    const payload = JSON.parse(responseText) as { [key: string]: unknown }; // Parse the normalized JSON payload for assertions.
+    const loggedOutput = consoleErrorSpy.mock.calls.map((call) => call.join(" ")).join("\n"); // Flatten the captured console output for assertions.
+
+    expect(response.status).toBe(503); // Ensure the explicit AppError 5xx status code is preserved.
+    expect(payload).toEqual({ // Verify the response uses the generic internal error envelope.
+      error: "InternalServerError", // Expect the stable internal error identifier for 5xx AppError failures.
+      message: "Internal server error.", // Expect the generic public message for internal failures.
+      status: 503, // Expect the status inside the JSON payload.
+      timestamp: expect.any(String), // Expect a traceable timestamp in the payload.
+    }); // Finish the 5xx AppError payload assertion.
+    expect(responseText).not.toContain("ReplicaTimeoutError"); // Ensure the custom AppError label never reaches the client response.
+    expect(responseText).not.toContain("Replica sync timeout."); // Ensure the custom AppError message never reaches the client response.
+    expect(responseText).not.toContain("safe-diagnostic"); // Ensure internal diagnostic details stay off the client response.
+    expect(loggedOutput).toContain("safe-diagnostic"); // Ensure sanitized AppError diagnostics still reach the server logs.
+    expect(loggedOutput).not.toContain("token-value-123"); // Ensure secret-bearing AppError detail values remain redacted in logs.
+  }); // Finish the 5xx AppError regression test.
 
   it("keeps password validation paths usable while still redacting secrets", async () => { // Verify password-like field names remain actionable in validation details.
     const port = await startServer(createTestApp()); // Start the isolated middleware test app.
@@ -269,4 +298,24 @@ describe("error middleware", () => { // Cover the global error handler and valid
     expect(loggedOutput).toContain("safe-diagnostic"); // Ensure sanitized diagnostic details still reach the server logs for traceability.
     expect(loggedOutput).not.toContain("token-value-123"); // Ensure the server logs still redact secret-bearing diagnostic values.
   }); // Finish the generic-5xx detail-hiding test.
+
+  it("defers to Express when headers were already sent", () => { // Verify the middleware avoids a second write after a partial response starts.
+    const error = new AppError(500, "Write already started.", { error: "StreamWriteError" }); // Create a representative internal server error for the delegation path.
+    const request = { // Build the minimal request shape the middleware reads.
+      method: "GET", // Preserve the HTTP method field used by the logger path.
+      originalUrl: "/partial-response?accessToken=plain-secret", // Include a secret-bearing URL to prove the middleware exits before logging.
+      url: "/partial-response?accessToken=plain-secret", // Mirror the URL fallback used by the middleware.
+    } as Parameters<typeof errorMiddleware>[1]; // Narrow the request mock to the middleware parameter type.
+    const statusSpy = jest.fn(); // Track whether the middleware tries to set a status on an already-started response.
+    const jsonSpy = jest.fn(); // Track whether the middleware tries to emit a second JSON payload.
+    const response = { headersSent: true, status: statusSpy, json: jsonSpy } as unknown as Parameters<typeof errorMiddleware>[2]; // Build the minimal response mock needed for the headers-sent branch.
+    const next = jest.fn(); // Capture delegation back into Express for the partial-response path.
+
+    errorMiddleware(error, request, response, next); // Invoke the middleware directly so the headers-sent guard can be asserted in isolation.
+
+    expect(statusSpy).not.toHaveBeenCalled(); // Ensure the middleware does not attempt to write another status code.
+    expect(jsonSpy).not.toHaveBeenCalled(); // Ensure the middleware does not attempt to write another JSON body.
+    expect(consoleErrorSpy).not.toHaveBeenCalled(); // Ensure the middleware exits before emitting a duplicate log entry.
+    expect(next).toHaveBeenCalledWith(error); // Ensure Express receives the original error for its built-in headers-sent handling.
+  }); // Finish the headers-sent regression test.
 }); // Finish the error middleware test suite.

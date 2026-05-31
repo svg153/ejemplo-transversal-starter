@@ -94,8 +94,12 @@ export function validateRequestBody(schema: ZodTypeAny): RequestHandler { // Cre
   }; // Finish the request validation middleware.
 } // Finish the request validation factory.
 
-export const errorMiddleware: ErrorRequestHandler = (error, request, response, _next) => { // Normalize every backend error into one JSON format.
-  void _next; // Preserve the four-argument Express error-handler signature without using the next callback.
+export const errorMiddleware: ErrorRequestHandler = (error, request, response, next) => { // Normalize every backend error into one JSON format.
+  if (response.headersSent) { // Defer to Express when an upstream handler already started the response.
+    next(error); // Avoid a second write that would otherwise trigger ERR_HTTP_HEADERS_SENT.
+    return; // Stop once the error has been handed back to Express.
+  } // Finish the headers-sent guard.
+
   const status = getErrorStatus(error); // Resolve the most appropriate HTTP status code for the failure.
   const errorLabel = getErrorLabel(error, status); // Resolve the stable public error identifier.
   const message = getPublicMessage(error, status); // Resolve the sanitized public error summary.
@@ -148,6 +152,10 @@ function getErrorStatus(error: unknown): number { // Resolve the HTTP status cod
 } // Finish the status resolver.
 
 function getErrorLabel(error: unknown, status: number): string { // Resolve the stable error identifier exposed to clients.
+  if (status >= 500) { // Hide internal error identifiers from every server-error response, including AppError instances.
+    return "InternalServerError"; // Use a stable internal error identifier for all 5xx failures.
+  } // Finish the internal error label branch.
+
   if (error instanceof AppError) { // Respect explicit application error identifiers first.
     return sanitizeString(error.error); // Return the sanitized application error identifier.
   } // Finish the application error label branch.
@@ -159,10 +167,6 @@ function getErrorLabel(error: unknown, status: number): string { // Resolve the 
   if (isMalformedJsonError(error)) { // Normalize malformed JSON errors.
     return "BadRequestError"; // Use a stable bad-request identifier for parser failures.
   } // Finish the malformed JSON label branch.
-
-  if (status >= 500) { // Hide unexpected internal error names from clients.
-    return "InternalServerError"; // Use a stable internal error identifier for unhandled exceptions.
-  } // Finish the internal error label branch.
 
   if (error instanceof Error && error.name.trim() !== "" && error.name !== "Error") { // Reuse explicit non-generic names for known non-500 errors.
     return sanitizeString(error.name); // Return the sanitized native error name.
@@ -187,6 +191,10 @@ function getErrorLabel(error: unknown, status: number): string { // Resolve the 
 } // Finish the error label resolver.
 
 function getPublicMessage(error: unknown, status: number): string { // Resolve the sanitized human-readable message exposed to clients.
+  if (status >= 500) { // Hide internal failure messages from every server-error response, including AppError instances.
+    return "Internal server error."; // Use a generic public message for all 5xx failures.
+  } // Finish the internal error message branch.
+
   if (error instanceof AppError) { // Respect explicit application error messages first.
     return sanitizeString(error.message); // Return the sanitized application error message.
   } // Finish the application error message branch.
@@ -198,10 +206,6 @@ function getPublicMessage(error: unknown, status: number): string { // Resolve t
   if (isMalformedJsonError(error)) { // Normalize malformed JSON parser failures.
     return "Malformed JSON request body."; // Use a stable public message for parse failures.
   } // Finish the malformed JSON message branch.
-
-  if (status >= 500) { // Hide unexpected internal failure details from clients.
-    return "Internal server error."; // Use a generic public message for unhandled exceptions.
-  } // Finish the internal error message branch.
 
   if (error instanceof Error && error.message.trim() !== "") { // Reuse explicit messages for known non-500 errors.
     return sanitizeString(error.message); // Return the sanitized native error message.
