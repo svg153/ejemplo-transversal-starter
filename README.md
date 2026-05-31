@@ -5,16 +5,16 @@
 
 ## ¿Por qué este proyecto?
 
-Es la base del curso *"IA Aplicada para Developers Senior"*. Cada técnica que aprendes en las sesiones se aplica aquí:
+Es la base del curso _"IA Aplicada para Developers Senior"_. Cada técnica que aprendes en las sesiones se aplica aquí:
 
-| Sesión | Técnica | Qué haces en el proyecto |
-|--------|---------|-------------------------|
-| 01-02  | Prompting avanzado | Generas boilerplate de API REST con Copilot |
-| 02     | Code review asistido | Evalúas PRs con Copilot CLI |
-| 03     | Automatización CI/CD | GitHub Actions con tests + deploy |
-| 04     | Arquitectura & docs | C4 diagrams + ADRs |
-| 05     | MCP | Servidor MCP que expone tu contexto de proyecto |
-| 07     | Adopción en equipo | Flujo completo + checklist |
+| Sesión | Técnica              | Qué haces en el proyecto                        |
+| ------ | -------------------- | ----------------------------------------------- |
+| 01-02  | Prompting avanzado   | Generas boilerplate de API REST con Copilot     |
+| 02     | Code review asistido | Evalúas PRs con Copilot CLI                     |
+| 03     | Automatización CI/CD | GitHub Actions con tests + deploy               |
+| 04     | Arquitectura & docs  | C4 diagrams + ADRs                              |
+| 05     | MCP                  | Servidor MCP que expone tu contexto de proyecto |
+| 07     | Adopción en equipo   | Flujo completo + checklist                      |
 
 ## Estructura del proyecto
 
@@ -88,6 +88,8 @@ cp .env.example .env
 # Instalar dependencias globales (opcional, Docker maneja todo)
 npm install
 ```
+
+Si todavía no has creado `.env`, cópialo desde `.env.example` antes de arrancar la API localmente; los tests de `apps/api` preparan su `JWT_SECRET` vía Jest bootstrap.
 
 ### 2. Levantar con Docker Compose
 
@@ -167,6 +169,7 @@ Lo que ya viene operativo en el starter es el healthcheck del API y una pantalla
 - Las rutas `/api/tasks`, `/api/users` requieren token
 - Generar: `POST /auth/login` con `{ email, password }`
 - Enviar en header: `Authorization: Bearer <token>`
+- En la implementación actual del starter, la única ruta protegida disponible es `GET /api/health/protected` y queda limitada al rol `admin`
 
 ### 2. **TypeORM + PostgreSQL**
 
